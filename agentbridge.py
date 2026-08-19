@@ -4,7 +4,7 @@ AgentBridge — Connect any AI agent to Discord, Slack, Telegram via a simple YA
 One file. Zero dependencies. Multi-platform.
 """
 
-import json, os, sys, argparse, yaml
+import json, os, sys, argparse
 from typing import Dict, Optional
 
 CONFIG_PATH = os.path.expanduser("~/.agentbridge.yaml")
@@ -43,6 +43,84 @@ routing:
   rules: []
 """
 
+def _yaml_load(text):
+    """Parse the minimal YAML subset AgentBridge needs (no third-party deps).
+
+    Handles indentation-nested mappings, inline lists [a, b], quoted and bare
+    scalars, booleans, integers, and # comments. Replaces the `yaml` library so
+    the tool stays zero-dependency.
+    """
+    def parse_scalar(s):
+        s = s.split("#", 1)[0].strip()  # strip trailing inline comment
+        if s == "":
+            return ""
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+            return s[1:-1]  # quoted string
+        low = s.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        if low in ("null", "none", "~"):
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                return float(s)
+            except ValueError:
+                return s
+
+    def parse_list(s):
+        s = s.strip()
+        if s.startswith("[") and s.endswith("]"):
+            inner = s[1:-1].strip()
+            if not inner:
+                return []
+            return [parse_scalar(x) for x in inner.split(",")]
+        return parse_scalar(s)
+
+    # Tokenize into (indent, key, rest) for lines of the form "key: value".
+    items = []
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#") or ":" not in line:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        key, _, rest = line.partition(":")
+        key = key.strip()
+        if key.startswith("-"):
+            continue  # ignore list-item lines (none in the AgentBridge schema)
+        items.append((indent, key, rest.strip()))
+
+    idx = [0]
+
+    def parse_block(indent):
+        result = {}
+        while idx[0] < len(items):
+            ind, key, rest = items[idx[0]]
+            if ind < indent:
+                break  # back up to the parent level
+            if ind > indent:
+                idx[0] += 1
+                continue
+            idx[0] += 1
+            if rest == "":
+                # A key with no inline value: its children are the next deeper
+                # indented lines, or an empty mapping if none follow.
+                if idx[0] < len(items) and items[idx[0]][0] > indent:
+                    result[key] = parse_block(items[idx[0]][0])
+                else:
+                    result[key] = {}
+            else:
+                result[key] = parse_list(rest)
+        return result
+
+    if not items:
+        return {}
+    return parse_block(items[0][0])
+
+
 def init_config():
     if not os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, "w") as f:
@@ -56,7 +134,7 @@ def load_config() -> Dict:
         print("❌ No config found. Run 'agentbridge init' first.")
         sys.exit(1)
     with open(CONFIG_PATH) as f:
-        return yaml.safe_load(f)
+        return _yaml_load(f.read())
 
 def validate_config(config: Dict) -> list:
     issues = []
